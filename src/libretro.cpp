@@ -33,6 +33,15 @@ static bool borders = true;
 static bool libretro_supports_bitmasks;
 static std::string flash_save_path;
 
+#if defined(__linux__) && defined(__GLIBC__)
+// zig links no crtbeginS.o, so nothing runs this DSO's atexit destructors on dlclose
+extern "C" void* __dso_handle;
+extern "C" void __cxa_finalize(void*);
+__attribute__((destructor)) static void finalize_dso() {
+	__cxa_finalize(&__dso_handle);
+}
+#endif
+
 static void fallback_log(enum retro_log_level level, const char* fmt, ...) {
 	(void) level;
 	va_list va;
@@ -110,16 +119,17 @@ static bool read_file(const std::string& path, std::vector<uint8_t>& out) {
 	return ok;
 }
 
-static void load_flash_save() {
+static bool load_flash_save(const std::string& path) {
 	std::vector<uint8_t> xor_data;
-	if(!read_file(flash_save_path, xor_data)) return;
+	if(path.empty() || !read_file(path, xor_data)) return false;
 	uint8_t* flash = GameTank::FlashData();
 	const uint8_t* rom = GameTank::OriginalRom();
 	size_t n = xor_data.size() < GameTank::FlashSize() ? xor_data.size() : GameTank::FlashSize();
 	for(size_t i = 0; i < n; i++) {
 		flash[i] = rom[i] ^ xor_data[i];
 	}
-	log_cb(RETRO_LOG_INFO, "[GameTank] Loaded flash save %s\n", flash_save_path.c_str());
+	log_cb(RETRO_LOG_INFO, "[GameTank] Loaded flash save %s\n", path.c_str());
+	return true;
 }
 
 static void write_flash_save() {
@@ -141,12 +151,26 @@ static void write_flash_save() {
 	fclose(f);
 }
 
-static std::string flash_save_path_for(const char* game_path) {
+static size_t archive_delim(const std::string& path) {
+	static const char* const exts[] = { ".zip#", ".7z#", ".apk#" };
+	std::string lower(path);
+	for(size_t i = 0; i < lower.size(); i++) {
+		if(lower[i] >= 'A' && lower[i] <= 'Z') lower[i] += 'a' - 'A';
+	}
+	for(const char* ext : exts) {
+		size_t pos = lower.find(ext);
+		if(pos != std::string::npos) return pos + strlen(ext) - 1;
+	}
+	return std::string::npos;
+}
+
+static std::string flash_save_path_for(const char* game_path, bool name_after_archive) {
 	const char* save_dir = NULL;
 	if(!game_path || !environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &save_dir) || !save_dir) {
 		return "";
 	}
 	std::string name(game_path);
+	if(name_after_archive) name = name.substr(0, archive_delim(name));
 	size_t slash = name.find_last_of("/\\");
 	if(slash != std::string::npos) name = name.substr(slash + 1);
 	size_t dot = name.find_last_of('.');
@@ -351,8 +375,10 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
 
 	flash_save_path.clear();
 	if(GameTank::HasFlash()) {
-		flash_save_path = flash_save_path_for(game->path);
-		if(!flash_save_path.empty()) load_flash_save();
+		flash_save_path = flash_save_path_for(game->path, true);
+		if(!load_flash_save(flash_save_path)) {
+			load_flash_save(flash_save_path_for(game->path, false));
+		}
 		GameTank::Reset();
 	}
 
